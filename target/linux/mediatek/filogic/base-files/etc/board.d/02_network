@@ -289,7 +289,7 @@ mediatek_setup_interfaces()
 		ucidef_set_interfaces_lan_wan "lan1 lan2 eth2.1" "eth1"
 		;;
 	tplink,tl-7dr7299-v1-dsa)
-		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 lan5 lan6 lan7" "eth1"
+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4 lan5 lan6 sfp" "eth1"
 		;;
 	tplink,tl-xdr6086|\
 	wavlink,wl-wn586x3)
