@@ -1,0 +1,97 @@
+# mt_wifi: use the kernel CSPRNG for GenRandom and RandomByte
+#
+# CVE: related to CVE-2023-32831 (same RandomByte LFSR, WPS PIN);
+#      no CVE assigned for the SAE use (as of the 2026-12-12 disclosure)
+# Issue: GenRandom() used PRF-SHA1 with an all-zero KeyCounter over a MAC and
+#        jiffies; RandomByte() was a 32-bit LFSR seeded from jiffies.  The
+#        ANonce (issue 1b) and the WPA3 SAE commit scalar / PMK could be
+#        predicted or recovered offline.
+# Fix: generate these values from the kernel CSPRNG (MtRandom32()).
+# PoC: 02_zero_pmk_wps_path.py, sae_state_search.py (issues 1b, 4, 5)
+# Reference: https://www.openwall.com/lists/oss-security/2026/12/12/5 (issues 1b, 4, 5)
+# Reference: https://subjective.work/blog/saenguine/en.html
+# Reported-by: Mohammed al-Ramadany
+#
+--- a/mt_wifi/embedded/common/mlme.c
++++ b/mt_wifi/embedded/common/mlme.c
+@@ -6825,27 +6825,11 @@
+  */
+ UCHAR RandomByte(RTMP_ADAPTER *pAd)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
++	(void)pAd;
+ 
+-	R = 0;
+-
+-	if (pAd->Mlme.ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&pAd->Mlme.ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (pAd->Mlme.ShiftReg & 0x00000001) {
+-			pAd->Mlme.ShiftReg = ((pAd->Mlme.ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			pAd->Mlme.ShiftReg = pAd->Mlme.ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	/* The kernel CSPRNG replaces the 32-bit LFSR that was seeded from
++	 * jiffies and used for SAE scalars and other security material. */
++	return (UCHAR)(MtRandom32() & 0xFF);
+ }
+ 
+ 
+--- a/mt_wifi/embedded/security/cmm_wpa.c
++++ b/mt_wifi/embedded/security/cmm_wpa.c
+@@ -1246,35 +1246,19 @@
+ 	IN	UCHAR			*macAddr,
+ 	OUT	UCHAR			*random)
+ {
+-	INT		i, curr;
+-	UCHAR	local[80], KeyCounter[32];
+-	UCHAR	result[80];
+-	ULONG	CurrentTime;
+-	UCHAR	prefix[] = {'I', 'n', 'i', 't', ' ', 'C', 'o', 'u', 'n', 't', 'e', 'r'};
+-	/* Zero the related information*/
+-	NdisZeroMemory(result, 80);
+-	NdisZeroMemory(local, 80);
+-	NdisZeroMemory(KeyCounter, 32);
++	INT		i;
++	UINT32	rnd;
+ 
+-	for	(i = 0;	i <	32;	i++) {
+-		/* copy the local MAC address*/
+-		COPY_MAC_ADDR(local, macAddr);
+-		curr =	MAC_ADDR_LEN;
+-		/* concatenate the current time*/
+-		NdisGetSystemUpTime(&CurrentTime);
+-		NdisMoveMemory(&local[curr],  &CurrentTime,	sizeof(CurrentTime));
+-		curr +=	sizeof(CurrentTime);
+-		/* concatenate the last result*/
+-		NdisMoveMemory(&local[curr],  result, 32);
+-		curr +=	32;
+-		/* concatenate a variable */
+-		NdisMoveMemory(&local[curr],  &i,  2);
+-		curr +=	2;
+-		/* calculate the result*/
+-		PRF(KeyCounter, 32, prefix, 12, local, curr, result, 32);
+-	}
++	(void)pAd;
++	(void)macAddr;
+ 
+-	NdisMoveMemory(random, result,	32);
++	/* Use the kernel CSPRNG.  The old construction hashed an all-zero
++	 * KeyCounter together with the MAC address and jiffies, which made
++	 * ANonce values predictable. */
++	for (i = 0; i < (LEN_KEY_DESC_NONCE / sizeof(UINT32)); i++) {
++		rnd = MtRandom32();
++		NdisMoveMemory(random + i * sizeof(UINT32), &rnd, sizeof(rnd));
++	}
+ }
+ 
+ 

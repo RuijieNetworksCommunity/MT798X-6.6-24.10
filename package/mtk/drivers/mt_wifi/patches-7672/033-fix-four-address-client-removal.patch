@@ -1,0 +1,24 @@
+# mt_wifi: require a port-secured sender before 4-address entry moves
+#
+# CVE: none assigned (public disclosure 2026-12-12; no CVE ID in the report)
+# Issue: a 4-address data frame naming another client as Address 4 made the
+#        driver delete that client's entry (issue 6b).
+# Fix: only process the Address-4 move when the sender's port is secured.
+# PoC: 08_four_address_client_removal.py (issue 6b)
+# Reference: https://www.openwall.com/lists/oss-security/2026/12/12/5 (issue 6b)
+# Reference: https://subjective.work/blog/saenguine/en.html
+# Reported-by: Mohammed al-Ramadany
+#
+--- a/mt_wifi/embedded/ap/ap_data.c
++++ b/mt_wifi/embedded/ap/ap_data.c
+@@ -3694,7 +3694,9 @@
+ 		if (!pEntry)
+ 			pEntry = MacTableLookup(pAd, pRxBlk->Addr2);
+ 
+-		if (pEntry && (IS_ENTRY_A4(pEntry)
++		if (pEntry &&
++		    (pAd->tr_ctl.tr_entry[pEntry->wcid].PortSecured == WPA_802_1X_PORT_SECURED) &&
++		    (IS_ENTRY_A4(pEntry)
+ #ifdef MWDS
+ 			|| ((pFmeCtrl->SubType & 0x08) && RTMPEqualMemory(EAPOL, pRxBlk->pData+LENGTH_802_11_WITH_ADDR4+LENGTH_WMMQOS_H+6, 2))
+ #endif

@@ -1,0 +1,48 @@
+# mt_wifi: drop plaintext data before a client's port is secured
+#
+# CVE: CVE-2025-20674
+# Issue: plaintext data frames were accepted between association and the end
+#        of the 4-way handshake on WPA2 (issue 3).
+# Fix: enforce PortSecured before delivering non-EAPOL data in both the
+#      header-translated 802.3 path and the 802.11 path.
+# PoC: 04_preauth_plaintext_data.py (issue 3)
+# Reference: https://www.openwall.com/lists/oss-security/2026/12/12/5 (issue 3)
+# Reference: https://subjective.work/blog/saenguine/en.html
+# Reference: CVE-2025-20674 (DEVCORE / Wei-Che Kao)
+# Reported-by: Mohammed al-Ramadany
+#
+--- a/mt_wifi/embedded/common/cmm_data.c
++++ b/mt_wifi/embedded/common/cmm_data.c
+@@ -6313,7 +6313,9 @@
+ 
+ 			/* drop all non-EAP DATA frame before peer's Port-Access-Control is secured */
+ 			if ((pEntry->wdev->wdev_type == WDEV_TYPE_AP || pEntry->wdev->wdev_type == WDEV_TYPE_GO) &&
+-					IS_ENTRY_CLIENT(pEntry) && (pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP)) {
++					IS_ENTRY_CLIENT(pEntry) &&
++					((pEntry->PrivacyFilter == Ndis802_11PrivFilter8021xWEP) ||
++					 (pAd->tr_ctl.tr_entry[pEntry->wcid].PortSecured != WPA_802_1X_PORT_SECURED))) {
+ 				/*
+ 				   If	1) no any EAP frame is received within 5 sec and
+ 				   2) an encrypted non-EAP frame from peer associated STA is received,
+@@ -6752,6 +6754,21 @@
+ {
+ 	FRAME_CONTROL *FC = (FRAME_CONTROL *)pRxBlk->FC;
+ 
++#ifdef CONFIG_AP_SUPPORT
++	/* Do not deliver plaintext data for a client whose port is not secured
++	 * yet.  The 802.11 path enforces this in rx_data_frm_announce(); the
++	 * header-translated 802.3 path must enforce it as well. */
++	if (pEntry && IS_ENTRY_CLIENT(pEntry) &&
++	    ((wdev->wdev_type == WDEV_TYPE_AP) || (wdev->wdev_type == WDEV_TYPE_GO)) &&
++	    (pAd->tr_ctl.tr_entry[pEntry->wcid].PortSecured != WPA_802_1X_PORT_SECURED)) {
++		MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_INFO,
++			 "Drop plaintext data from unsecured STA "MACSTR"\n",
++			 MAC2STR(pEntry->Addr));
++		RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++		return;
++	}
++#endif /* CONFIG_AP_SUPPORT */
++
+ 	if (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC   &&	(FC->Type == FC_TYPE_DATA)) {
+ 		MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_ERROR, "%s: CM,	wcid=%d\n", __func__, pRxBlk->wcid);
+ 		MTWF_DBG(pAd, DBG_CAT_RX, DBG_SUBCAT_ALL, DBG_LVL_INFO, "Addr1="MACSTR"\t", MAC2STR(pRxBlk->Addr1));

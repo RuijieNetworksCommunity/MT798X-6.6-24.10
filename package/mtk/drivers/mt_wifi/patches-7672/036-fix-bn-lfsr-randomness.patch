@@ -1,0 +1,78 @@
+# mt_wifi: use the kernel CSPRNG for BN/ECC private-key generation
+#
+# CVE: related to CVE-2023-32831 (same RandomByte generator, WPS PIN);
+#      no CVE assigned for the OWE/SAE-PK private-key use (as of the 2026-12-12 disclosure)
+# Issue: bn_lib.c and crypt_biginteger.c still generated random bytes with a
+#        32-bit jiffies-seeded LFSR; BN_rand_range()/ecc_gen_key() use it for
+#        OWE ECDH and SAE-PK private keys (issue 4 class).
+# Fix: replace randombyte() with MtRandom32() (kernel CSPRNG).
+# PoC: sae_state_search.py (issue 4)
+# Reference: https://www.openwall.com/lists/oss-security/2026/12/12/5 (issue 4)
+# Reference: https://subjective.work/blog/saenguine/en.html
+# Reported-by: Mohammed al-Ramadany
+#
+--- a/mt_wifi/embedded/security/bn_lib.c
++++ b/mt_wifi/embedded/security/bn_lib.c
+@@ -6372,27 +6372,10 @@
+ 
+ static UCHAR randombyte(void)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
+-	static ULONG ShiftReg;
+-	R = 0;
+-
+-	if (ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (ShiftReg & 0x00000001) {
+-			ShiftReg = ((ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			ShiftReg = ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	/* Use the kernel CSPRNG; the old jiffies-seeded 32-bit LFSR was
++	 * predictable.  This feeds BN_rand_range() and therefore the ECDH
++	 * and SAE-PK private keys. */
++	return (UCHAR)(MtRandom32() & 0xFF);
+ }
+ 
+ static int bnrand(int pseudorand, BIGNUM *rnd, int bits, int top, int bottom)
+--- a/mt_wifi/embedded/security/crypt_biginteger.c
++++ b/mt_wifi/embedded/security/crypt_biginteger.c
+@@ -294,26 +294,8 @@
+ 
+ static UCHAR randombyte(void)
+ {
+-	ULONG i;
+-	UCHAR R = 0, Result;
+-	static ULONG ShiftReg;
+-
+-	if (ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (ShiftReg & 0x00000001) {
+-			ShiftReg = ((ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			ShiftReg = ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	/* Use the kernel CSPRNG instead of the jiffies-seeded LFSR. */
++	return (UCHAR)(MtRandom32() & 0xFF);
+ }
+ 
+ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)

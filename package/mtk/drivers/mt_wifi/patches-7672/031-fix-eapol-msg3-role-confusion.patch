@@ -1,0 +1,44 @@
+# mt_wifi: reject Authenticator EAPOL-Key frames on AP interfaces
+#
+# CVE: none assigned (public disclosure 2026-12-12; no CVE ID in the report)
+# Issue: a message-3-shaped EAPOL-Key frame sent to the AP was handled by the
+#        Supplicant role state machine and reached WPABuildPairMsg4(), which
+#        dereferenced a NULL associated-AP entry and rebooted the AP (issue 7b).
+# Fix: drop KeyAck=1 frames on AP/GO wdevs; guard STA_PORT_SECURED_BY_WDEV
+#      against a missing associated-AP entry.
+# PoC: 06_msg4_null_deref_crash.py (issue 7b)
+# Reference: https://www.openwall.com/lists/oss-security/2026/12/12/5 (issue 7b)
+# Reference: https://subjective.work/blog/saenguine/en.html
+# Reported-by: Mohammed al-Ramadany
+#
+--- a/mt_wifi/embedded/include/sta.h
++++ b/mt_wifi/embedded/include/sta.h
+@@ -48,6 +48,8 @@
+ 		PSTA_ADMIN_CONFIG pStaCfg = GetStaCfgByWdev(_pAd, __wdev); \
+ 		MAC_TABLE_ENTRY *pMEntry = NULL;    \
+ 		pMEntry = GetAssociatedAPByWdev(_pAd, __wdev);   \
++		if (!pMEntry || !pStaCfg) \
++			break; \
+ 		__wdev->PortSecured = WPA_802_1X_PORT_SECURED; \
+ 		RTMP_IndicateMediaState(_pAd, NdisMediaStateConnected); \
+ 		NdisAcquireSpinLock(&((_pAd)->MacTabLock)); \
+--- a/mt_wifi/embedded/security/cmm_wpa.c
++++ b/mt_wifi/embedded/security/cmm_wpa.c
+@@ -7565,6 +7565,17 @@
+ 		/* An EAPOL-Key frame that is sent by the Supplicant in response to an EAPOL-*/
+ 		/* Key frame from the Authenticator must not have the Ack bit set.*/
+ 		if (peerKeyInfo.KeyAck == 1) {
++			/* These frames come from the Authenticator and belong to the
++			 * Supplicant role.  Never run the station-side state machine on
++			 * an AP/GO interface. */
++			if ((Elem->wdev == NULL) ||
++			    (Elem->wdev->wdev_type == WDEV_TYPE_AP) ||
++			    (Elem->wdev->wdev_type == WDEV_TYPE_GO)) {
++				MTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++					 "Drop Authenticator EAPOL-Key on AP interface from "MACSTR"\n",
++					 MAC2STR(pHeader->Addr2));
++				return;
++			}
+ 			/* The frame is snet by Authenticator. So the Supplicant side shall handle this.*/
+ 			/*
+ 				IOT with 3COM 3CRWE454G72, Mode : WL-525 : According to 802.11i spec, actually we don't need to check the peerKeyInfo.Secure == 0 form peer RootAP

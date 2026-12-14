@@ -1,0 +1,90 @@
+# mt_wifi: refuse to run the 4-way handshake with an all-zero PMK
+#
+# CVE: none assigned (public disclosure 2026-12-12; no CVE ID in the report)
+# Issue: a station associated through the WPS-element path (issue 1a) could
+#        complete the 4-way handshake with a 32-byte zero PMK (issue 1b).
+# Fix: reject msg1/msg2/msg4 when the PMK is all zero; copy a cached PMKID
+#      PMK into the entry first so legitimate PMKID fast reconnects still work.
+# PoC: 02_zero_pmk_wps_path.py (issue 1b)
+# Reference: https://www.openwall.com/lists/oss-security/2026/12/12/5 (issue 1b)
+# Reference: https://subjective.work/blog/saenguine/en.html
+# Reported-by: Mohammed al-Ramadany
+#
+--- a/mt_wifi/embedded/security/cmm_wpa.c
++++ b/mt_wifi/embedded/security/cmm_wpa.c
+@@ -5080,6 +5080,18 @@
+ }
+ 
+ 
++static BOOLEAN is_zero_pmk(const UCHAR *pmk, UINT len)
++{
++	UINT i;
++
++	for (i = 0; i < len; i++) {
++		if (pmk[i])
++			return FALSE;
++	}
++
++	return TRUE;
++}
++
+ VOID WPABuildPairMsg1(
+ 	IN PRTMP_ADAPTER pAd,
+ 	IN struct _SECURITY_CONFIG *pSecConfig,
+@@ -5144,6 +5156,27 @@
+ 		}
+ 	}
+ #endif /* WSC_AP_SUPPORT */
++
++	/* A cached PMKID is a valid PMK source for a fast reconnect: copy the
++	 * cached PMK before checking whether the key is present. */
++	if (is_zero_pmk(pSecConfig->PMK, LEN_PMK) &&
++	    is_pmkid_cache_in_sec_config(pSecConfig)) {
++		UINT8 pmk_len = LEN_PMK;
++
++		if (IS_AKM_SHA384(pSecConfig->AKMMap) ||
++		    (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384))
++			pmk_len = LEN_PMK_SHA384;
++		NdisMoveMemory(pSecConfig->PMK, pSecConfig->pmk_cache, pmk_len);
++	}
++
++	/* Never start a 4-way handshake with an all-zero PMK. */
++	if (is_zero_pmk(pSecConfig->PMK, LEN_PMK)) {
++		pHandshake4Way->WpaState = AS_NOTUSE;
++		MTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++			 "zero PMK, refuse to start 4-way handshake\n");
++		return;
++	}
++
+ 	/* Increment replay counter by 1*/
+ 	ADD_ONE_To_64BIT_VAR(pHandshake4Way->ReplayCounter);
+ 	/* Randomly generate ANonce */
+@@ -6288,6 +6321,14 @@
+ 		return;
+ 	}
+ 
++	/* Refuse to derive a PTK from an all-zero PMK.  A secured network
++	 * must have a real PMK here; otherwise any attacker knows the key. */
++	if (is_zero_pmk(pSecConfig->PMK, LEN_PMK)) {
++		MTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++			 "zero PMK, drop msg2 from "MACSTR"\n", MAC2STR(pEntry->Addr));
++		return;
++	}
++
+ 	/* pointer to 802.11 header*/
+ 	pHeader = (PHEADER_802_11)Elem->Msg;
+ #ifdef A4_CONN
+@@ -6718,6 +6759,13 @@
+ 		return;
+ 	}
+ 
++	/* Refuse to complete the 4-way handshake with an all-zero PMK. */
++	if (is_zero_pmk(pSecConfig->PMK, LEN_PMK)) {
++		MTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++			 "zero PMK, drop msg4 from "MACSTR"\n", MAC2STR(pEntry->Addr));
++		return;
++	}
++
+ 	/* pointer to 802.11 header*/
+ 	pHeader = (PHEADER_802_11)Elem->Msg;
+ #ifdef A4_CONN

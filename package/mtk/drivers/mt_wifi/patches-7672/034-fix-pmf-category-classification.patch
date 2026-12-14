@@ -1,0 +1,41 @@
+# mt_wifi: classify PMF action frames with the same masked category
+#
+# CVE: none assigned (public disclosure 2026-12-12; no CVE ID in the report)
+# Issue: PMF_RobustFrameClassify() used the raw category byte while the action
+#        dispatcher masked off bit 7; category 0x85 was treated as non-robust
+#        and dispatched as category 5 (issue 8).
+# Fix: mask the category with 0x7F in the classifier and bound-check the offset;
+#      also reject too-short management frames before the length subtraction.
+# PoC: 09_pmf_category_bit.py (issue 8)
+# Reference: https://www.openwall.com/lists/oss-security/2026/12/12/5 (issue 8)
+# Reference: https://subjective.work/blog/saenguine/en.html
+# Reported-by: Mohammed al-Ramadany
+#
+--- a/mt_wifi/embedded/security/pmf.c
++++ b/mt_wifi/embedded/security/pmf.c
+@@ -902,7 +902,15 @@
+ 	case SUBTYPE_ACTION: {
+ 		if  ((IsRx == FALSE)
+ 			 || (IsRx && (pHdr->FC.Wep == 0))) {
+-			UCHAR Category = (UCHAR) (pHdr->Octet[(pHdr->FC.Order ? 4 : 0)]);
++			UINT offset = (pHdr->FC.Order ? 4 : 0);
++			UCHAR Category;
++
++			if (frame_len < (offset + 1))
++				return NORMAL_FRAME;
++			/* The action-frame dispatcher interprets the category with the
++			 * MSB masked off.  Classify the same value so 0x85 cannot be
++			 * treated as a non-robust category. */
++			Category = (UCHAR)(pHdr->Octet[offset] & 0x7F);
+ 
+ 			switch (Category) {
+ 			/* Refer to IEEE 802.11w Table7-24 */
+@@ -1426,6 +1434,8 @@
+ 
+ 	pMgmtFrame = (PUCHAR)FC;
+ 	mgmt_len = pRxBlk->MPDUtotalByteCnt;
++	if (mgmt_len < LENGTH_802_11)
++		return TRUE;
+ 
+ 	if (VALID_UCAST_ENTRY_WCID(pAd, pRxBlk->wcid))
+ 		pEntry = &pAd->MacTab.Content[pRxBlk->wcid];

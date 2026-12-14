@@ -1,0 +1,94 @@
+# mt_wifi: do not delete client entries on unauthenticated management frames
+#
+# CVE: related to CVE-2024-20137 (Authentication-frame client disconnection,
+#      algorithm 1 form); the cross-BSS/band Authentication and Association
+#      forms have no published CVE as of the 2026-12-12 disclosure
+# Issue: a spoofed Authentication frame (another BSSID/band, unsupported
+#        algorithm or challenge failure) deleted an existing client entry;
+#        a spoofed Association Request on another BSS/band did the same (issue 6a).
+# Fix: reject/ignore these frames and keep the existing client session.
+# PoC: 07_auth_frame_client_removal.py (issue 6a)
+# Reference: https://www.openwall.com/lists/oss-security/2026/12/12/5 (issue 6a)
+# Reference: https://subjective.work/blog/saenguine/en.html
+# Reported-by: Mohammed al-Ramadany
+#
+--- a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+@@ -1794,9 +1794,10 @@
+ 	ChBandIdx = HcGetBandByWdev(wdev);
+ 	if ((WdevBandIdx != ChBandIdx) || !RTMPEqualMemory(ie_list->Addr1,
+ 		pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid, MAC_ADDR_LEN)) {
+-		MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++		/* An Association Request is not authenticated; never let a spoofed
++		 * frame on another band/BSS evict an existing client. */
+ 		MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+-				"wcid%d exist in Band %d address-"MACSTR"  but Recv associte Band%d, CH%d address-"MACSTR"=> Del entry, please Send Auth first\n",
++				"wcid%d exist in Band %d address-"MACSTR"  but Recv associte Band%d, CH%d address-"MACSTR"=> ignore, keep existing session\n",
+ 				pEntry->wcid, WdevBandIdx, MAC2STR(pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid),
+ 				ChBandIdx, Elem->Channel, MAC2STR(ie_list->Addr1));
+ 		pEntry = NULL;
+--- a/mt_wifi/embedded/fsm/ap_mgmt_auth.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_auth.c
+@@ -711,16 +711,13 @@
+ 			MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+ 				"wcid%d exist in Band%d but Recv Band%d, CH%d => SKIP\n",
+ 				pEntry->wcid, WdevBandIdx, ChBandIdx, Elem->Channel);
+-			MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+-			pEntry = NULL;
++			/* An Authentication frame is unauthenticated.  Never let a
++			 * spoofed frame from another band/BSS evict an existing client. */
++			goto auth_failure;
+ 		} else if (!RTMPEqualMemory(pAuth_info->addr1,
+ 			pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid, MAC_ADDR_LEN)) {
+-			MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+-			pEntry = NULL;
+ 			MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN, "AUTH - Bssid does not match\n");
+-#ifdef MBO_SUPPORT
+-			is_mbo_bndstr_sta = 1;
+-#endif /* MBO_SUPPORT */
++			goto auth_failure;
+ 
+ 
+ 		} else {
+@@ -1490,9 +1487,8 @@
+ 				pAuth_info->addr2,
+ 				REASON_AKMP_NOT_VALID);
+ #endif
+-			/* If this STA exists, delete it. */
+-			if (pEntry)
+-				MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++			/* Do not delete the existing record: an unauthenticated frame
++			 * with an unsupported algorithm must not evict a client. */
+ 
+ 			MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN, "AUTH -Wrong algorithm Alg=%d, Seq=%d\n",
+ 					 pAuth_info->auth_alg, pAuth_info->auth_seq);
+@@ -1559,9 +1555,8 @@
+ 
+ 	if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
+ 		if (!RTMPEqualMemory(auth_info->addr1, pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid, MAC_ADDR_LEN)) {
+-			MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+-			pEntry = NULL;
+ 			MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN, "AUTH - Bssid does not match\n");
++			goto error;
+ 		} else
+ 			ba_session_tear_down_all(pAd, pEntry->wcid, FALSE);
+ 	}
+@@ -1636,7 +1631,6 @@
+ 						REASON_MIC_FAILURE);
+ #endif
+ 
+-				MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+ 				/*Chtxt[127]='\0'; */
+ 				/*pAd->ApMlmeAux.Challenge[127]='\0'; */
+ 				MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_WARN, "%s\n",
+@@ -1662,9 +1656,7 @@
+ 				REASON_MIC_FAILURE);
+ #endif
+ 
+-		/* If this STA exists, delete it. */
+-		if (pEntry)
+-			MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++		/* Do not delete the existing record for an unauthenticated frame. */
+ 	}
+ 
+ error:
