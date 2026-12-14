@@ -1,0 +1,982 @@
+================================================================================
+mt_wifi7 8.2.1.4 SAEnguine security fixes
+Target: package/mtk/drivers/mt_wifi7/src/mt_wifi  (generated 2026-12-14)
+
+CVE / vulnerability notes
+-------------------------
+CVE-2025-20674 (MediaTek, CVSS 3.1 9.8, CWE-863 Incorrect Authorization)
+  "In wlan AP driver, there is a possible way to inject arbitrary packet due
+   to a missing permission check." Patch ID WCNCR00413202 / Issue ID MSV-3303
+   (June 2025 Product Security Bulletin).
+   CVE record: https://vulnerability.circl.lu/vuln/fkie_cve-2025-20674
+  Fixed here: plaintext data frames accepted before the 4-way handshake
+  completes (rx_802_3_data_frm_announce / HDR_TRANS path; mtpoc 04).
+
+CVE-2024-20137 (MediaTek, CVSS 3.1 7.5, CWE-248 Uncaught Exception)
+  "In wlan driver, there is a possible client disconnection due to improper
+   handling of exceptional conditions." Patch ID WCNCR00384543 / Issue ID
+   MSV-1727 (December 2024 Product Security Bulletin).
+   CVE record: https://vulnerability.circl.lu/vuln/cve-2024-20137
+  Related to the spoofed Authentication frame client-removal path (mtpoc 07).
+
+CVE-2023-32831 (MediaTek, CVSS 3.1 5.5, CWE-330 Use of Insufficiently Random
+Values)
+  "In wlan driver, there is a possible PIN crack due to use of insufficiently
+   random values." Patch ID WCNCR00325055 / Issue ID MSV-868 (January 2024
+   Product Security Bulletin).
+   CVE record: https://vulnerability.circl.lu/vuln/cve-2023-32831
+  Related: the same weak PRNG (RandomByte / MtRandom8 32-bit LFSR) is used
+  for SAE rand/mask, allowing passive WPA3 PMK recovery (sae_state_search).
+
+New SAEnguine issues (Mohammed al-Ramadany, 2026-12-12) have no CVE assigned
+as of 2026-12-14: WPS-element association bypass + zero-PMK 4-way handshake
+(mtpoc 01/02), stale SAE instance reuse (03), OWE NULL pointer dereference
+(05), PMF category-bit bypass (09). Ref:
+  https://www.openwall.com/lists/oss-security/2026/12/12/5
+  https://subjective.work/blog/saenguine/en.html
+
+Fix list (mtpoc numbering): 01/02 ap_mgmt_assoc.c; 03 sae.c sae.h
+mgmt_entrytb.c; 04 cmm_data.c; 05 owe.c; 07 ap_mgmt_auth.c; 08 ap_data.c;
+09 pmf.c; weak PRNG cmm_wpa.c mlme.c rt_os_util.c bn_lib.c
+crypt_biginteger.c; defensive EAPOL-Key role check cmm_wpa.c (mtpoc 06).
+
+Patch-ID / Issue-ID values above are quoted from the referenced CVE records;
+they were not independently confirmed against a vendor bulletin in this
+repository. The CVE-2024-20137 and CVE-2023-32831 mappings to this patch
+are related-defect references, not vendor confirmation that these exact
+code sites are the patched root cause.
+
+Additional similar issues fixed in this revision:
+  - association/reassociation: clear the old pairwise key/GTK only after the
+    request has passed SSID/RSN/FT validation (previously done before checks).
+  - EAPOL-Key MIC failure report: verify the EAPOL MIC over the Request
+    frame with WpaVerifyMicFailureReport() before activating countermeasures
+    (the Request frame uses the Supplicant's own request counter, not the
+    AP replay counter, so WpaMessageSanity() replay-check cannot be used).
+  - SAE: delete H2E/SAEPK commit instances created for unsupported groups
+    (prevents SAE instance table exhaustion without MacTable entries).
+  - 02 state cleanup: only clear AKM/cipher/PMF state on non-associated
+    entries; assoc ACL/BL reject and APCLI 4-address delete paths now also
+    require non-associated / PortSecured sender.
+================================================================================
+diff --git a/mt_wifi/ap/ap_data.c b/mt_wifi/ap/ap_data.c
+index eeea3b8481..ad82878462 100644
+--- a/mt_wifi/ap/ap_data.c
++++ b/mt_wifi/ap/ap_data.c
+@@ -3800,6 +3800,10 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *
+ 			UCHAR *Pos = (pRxBlk->pData + 12);
+ 			BOOLEAN bTAMatchSA = MAC_ADDR_EQUAL(pEntry->Addr, pRxBlk->Addr4);
+ 
++			if (VALID_UCAST_ENTRY_WCID(pAd, pEntry->wcid))
++				tr_entry = tr_entry_get(pAd, pEntry->wcid);
++			else
++				tr_entry = NULL;
+ #ifdef DOT11_EHT_BE
+ 			if (pEntry->mlo.mlo_en && !bTAMatchSA)
+ 				bTAMatchSA = mld_entry_match_to_source_addr(pEntry, pRxBlk->Addr4);
+@@ -3815,7 +3819,8 @@ INT ap_rx_pkt_allowed(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *
+ 			   It means this source entry has moved to another one and hidden behind it.
+ 			   So delete this source entry!
+ 			*/
+-			if (!bTAMatchSA) { /* TA isn't same with SA case*/
++			if (!bTAMatchSA && tr_entry &&
++			    (tr_entry->PortSecured == WPA_802_1X_PORT_SECURED)) { /* TA isn't same with SA case*/
+ 				pMovedEntry = MacTableLookup(pAd, pRxBlk->Addr4);
+ 				if (pMovedEntry
+ #ifdef AIR_MONITOR
+diff --git a/mt_wifi/common/cmm_data.c b/mt_wifi/common/cmm_data.c
+index e8ff700520..4a43cb56b2 100644
+--- a/mt_wifi/common/cmm_data.c
++++ b/mt_wifi/common/cmm_data.c
+@@ -5002,6 +5002,11 @@ INT sta_rx_pkt_allow(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *p
+ 				*/
+ 
+ 				if (!bTAMatchSA) {
++						struct _STA_TR_ENTRY *pSrcTrEntry = NULL;
++
++						if (VALID_UCAST_ENTRY_WCID(pAd, pEntry->wcid))
++							pSrcTrEntry = tr_entry_get(pAd, pEntry->wcid);
++
+ 						MAC_TABLE_ENTRY *pMovedEntry = MacTableLookup(pAd, pRxBlk->Addr4);
+ 
+ 						if (pMovedEntry
+@@ -5025,7 +5030,9 @@ INT sta_rx_pkt_allow(RTMP_ADAPTER *pAd, struct wifi_dev *wdev, struct _RX_BLK *p
+ 									pMovedEntry->Addr, pMovedEntry->wdev->channel);
+ 						}
+ #endif /* WH_EVENT_NOTIFIER */
+-						if (pMovedEntry->NoDataIdleCount > 1) {
++						if (pMovedEntry->NoDataIdleCount > 1 &&
++						    pSrcTrEntry &&
++						    (pSrcTrEntry->PortSecured == WPA_802_1X_PORT_SECURED)) {
+ 							MTWF_DBG(pAd, DBG_CAT_RX, CATRX_RXINFO,
+ 								DBG_LVL_ERROR,
+ 								"ApCli found a entry(%02X:%02X:%02X:%02X:%02X:%02X) moved to another dev! Delete it from MAC table.\n",
+@@ -5851,6 +5858,28 @@ VOID rx_802_3_data_frm_announce(RTMP_ADAPTER *pAd, MAC_TABLE_ENTRY *pEntry, stru
+ {
+ 	struct tr_counter *tr_cnt = &pAd->tr_ctl.tr_cnt;
+ 	FRAME_CONTROL *FC = (FRAME_CONTROL *)pRxBlk->FC;
++	BOOLEAN eth_frame = TRUE;
++	UCHAR *pData = pRxBlk->pData;
++	UINT data_len = pRxBlk->DataSize;
++	UCHAR wdev_idx = wdev->wdev_idx;
++
++	if (pEntry && pEntry->Sst == SST_ASSOC) {
++		struct _STA_TR_ENTRY *tr_entry;
++
++		if (!VALID_UCAST_ENTRY_WCID(pAd, pEntry->wcid)) {
++			RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++			return;
++		}
++
++		tr_entry = tr_entry_get(pAd, pEntry->wcid);
++
++		if (!tr_entry || (tr_entry->PortSecured != WPA_802_1X_PORT_SECURED)) {
++			if (!RTMPCheckWPAframe(pAd, pEntry, pData, data_len, wdev_idx, eth_frame)) {
++				RELEASE_NDIS_PACKET(pAd, pRxBlk->pRxPacket, NDIS_STATUS_FAILURE);
++				return;
++			}
++		}
++	}
+ 
+ 	if (RX_BLK_TEST_FLAG(pRxBlk, fRX_CM) && FC   &&	(FC->Type == FC_TYPE_DATA)) {
+ 		MTWF_DBG(pAd, DBG_CAT_RX, CATRX_802_3D, DBG_LVL_ERROR,
+diff --git a/mt_wifi/common/fsm/ap_mgmt_assoc.c b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+index e9b55b920d..af69cd78f8 100644
+--- a/mt_wifi/common/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/common/fsm/ap_mgmt_assoc.c
+@@ -719,7 +719,12 @@ static USHORT APBuildAssociation
+ 		if (!CLIENT_STATUS_TEST_FLAG(pEntry, fCLIENT_STATUS_OSEN_CAPABLE))
+ #endif
+ 		{
+-			if (pEntry->bWscCapable == FALSE)
++			if (pEntry->bWscCapable == FALSE
++#ifdef WSC_INCLUDED
++			    || (wdev->WscControl.WscConfMode == WSC_DISABLE)
++			    || (wdev->WscControl.bWscTrigger == FALSE)
++#endif
++			   )
+ 			{
+ 				/* check the validity of the received RSNIE */
+ 				StatusCode = WPAValidateRSNIE(wdev,
+@@ -817,6 +822,14 @@ static USHORT APBuildAssociation
+ 					&(ie_list->cmm_ies.vendor_ie), &(pEntry->MlrCurState));
+ #endif
+ 				if (StatusCode != MLME_SUCCESS) {
++					if (pEntry->Sst != SST_ASSOC) {
++						CLEAR_SEC_AKM(pEntry->SecConfig.AKMMap);
++						CLEAR_PAIRWISE_CIPHER(&pEntry->SecConfig);
++						CLEAR_GROUP_CIPHER(&pEntry->SecConfig);
++#ifdef DOT11W_PMF_SUPPORT
++						pEntry->SecConfig.PmfCfg.UsePMFConnect = FALSE;
++#endif /* DOT11W_PMF_SUPPORT */
++					}
+ 					/* send wireless event - for RSN IE sanity check fail */
+ 					RTMPSendWirelessEvent(pAd, IW_RSNIE_SANITY_FAIL_EVENT_FLAG, pEntry->Addr, 0, 0);
+ 					MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
+@@ -1277,12 +1290,18 @@ BOOLEAN PeerAssocReqCmmSanity
+ #endif /* CONFIG_HOTSPOT_R3 */
+ 			if (NdisEqualMemory(eid_ptr->Octet, WPS_OUI, 4)) {
+ #ifdef WSC_AP_SUPPORT
+-#ifdef WSC_V2_SUPPORT
++				{
++					WSC_CTRL *pWscCtrl = &pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl;
+ 
+-				if ((pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl.WscV2Info.bWpsEnable) ||
+-					(pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.WscControl.WscV2Info.bEnableWpsV2 == FALSE))
++					if ((pWscCtrl->WscConfMode != WSC_DISABLE) &&
++					    (pWscCtrl->bWscTrigger == TRUE)
++#ifdef WSC_V2_SUPPORT
++					    && (pWscCtrl->WscV2Info.bWpsEnable ||
++						(pWscCtrl->WscV2Info.bEnableWpsV2 == FALSE))
+ #endif /* WSC_V2_SUPPORT */
+-					ie_lists->bWscCapable = TRUE;
++					   )
++						ie_lists->bWscCapable = TRUE;
++				}
+ #endif /* WSC_AP_SUPPORT */
+ 
+ #ifdef RT_CFG80211_SUPPORT
+@@ -1862,7 +1881,8 @@ static VOID ap_cmm_peer_assoc_req_action(
+ 
+ #if defined(CONFIG_MAP_SUPPORT)
+ #ifdef MAP_R6
+-	pEntry = MacTableLookup(pAd, ie_list->Addr2);
++	pEntry = MacTableLookup2(pAd, ie_list->Addr2,
++				 wdev_search_by_address(pAd, ie_list->Addr1));
+ 	if (!pEntry) {
+ 		MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
+ 				 "NoAuth MAC in reassoc case - "MACSTR"\n",
+@@ -1924,7 +1944,8 @@ static VOID ap_cmm_peer_assoc_req_action(
+ 	}
+ #endif /* DOT11_EHT_BE */
+ 
+-	pEntry = MacTableLookup(pAd, ie_list->Addr2);
++	pEntry = MacTableLookup2(pAd, ie_list->Addr2,
++				 wdev ? wdev : wdev_search_by_address(pAd, ie_list->Addr1));
+ 
+ 	if (!pEntry) {
+ 		MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
+@@ -2289,56 +2310,6 @@ static VOID ap_cmm_peer_assoc_req_action(
+ 
+ #endif /* DOT11W_PMF_SUPPORT */
+ 
+-	/* clear the previous Pairwise key table */
+-	if ((pEntry->Aid != 0)
+-#ifdef DOT11R_FT_SUPPORT
+-	&& (!IS_FT_STA(pEntry))
+-#endif /* DOT11R_FT_SUPPORT */
+-#ifdef OCE_FILS_SUPPORT
+-		&& (pEntry->filsInfo.auth_algo != AUTH_MODE_FILS)
+-#endif /* OCE_FILS_SUPPORT */
+-		&& ((!IS_AKM_OPEN(pEntry->SecConfig.AKMMap)) || (!IS_AKM_SHARED(pEntry->SecConfig.AKMMap))
+-#ifdef DOT1X_SUPPORT
+-			|| IS_IEEE8021X(&pEntry->SecConfig)
+-#endif /* DOT1X_SUPPORT */
+-		   )) {
+-		ASIC_SEC_INFO *Info;
+-		/* clear GTK state */
+-		pEntry->SecConfig.Handshake.GTKState = REKEY_NEGOTIATING;
+-		NdisZeroMemory(&pEntry->SecConfig.PTK, LEN_MAX_PTK);
+-		/* Set key material to Asic */
+-
+-		os_alloc_mem(pAd, (UCHAR **)&Info, sizeof(ASIC_SEC_INFO));
+-		if (Info == NULL) {
+-			MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
+-				"allocate memory for Info failed!\n");
+-			goto assoc_check;
+-		}
+-		os_zero_mem(Info, sizeof(ASIC_SEC_INFO));
+-
+-		Info->Operation = SEC_ASIC_REMOVE_PAIRWISE_KEY;
+-		Info->Wcid = pEntry->wcid;
+-#ifdef SW_CONNECT_SUPPORT
+-		if (IS_SW_STA(tr_entry))
+-			Info->Wcid = tr_entry->HwWcid;
+-
+-		if (IS_NORMAL_STA(tr_entry))
+-#endif /* SW_CONNECT_SUPPORT */
+-		{
+-			/* Set key material to Asic */
+-			HW_ADDREMOVE_KEYTABLE(pAd, Info);
+-		}
+-#if defined(DOT1X_SUPPORT) && !defined(RADIUS_ACCOUNTING_SUPPORT)
+-
+-		/* Notify 802.1x daemon to clear this sta info */
+-		if (IS_AKM_1X(pEntry->SecConfig.AKMMap)
+-			|| IS_IEEE8021X(&pEntry->SecConfig))
+-			DOT1X_InternalCmdAction(pAd, pEntry, DOT1X_DISCONNECT_ENTRY);
+-
+-#endif /* DOT1X_SUPPORT */
+-		os_free_mem(Info);
+-	}
+-
+ 	pEntry->bWscCapable = ie_list->bWscCapable;
+ #ifdef WSC_AP_SUPPORT
+ 	/* since sta has been left, ap should receive EapolStart and EapRspId again. */
+@@ -2368,7 +2339,8 @@ static VOID ap_cmm_peer_assoc_req_action(
+ #endif /* CFG_RSNO_SUPPORT */
+ 				)
+ 			&& (IS_AKM_WPA_CAPABILITY_Entry(wdev))
+-			&& (wsc_ctrl->WscConfMode != WSC_DISABLE))
++			&& (wsc_ctrl->WscConfMode != WSC_DISABLE)
++			&& (wsc_ctrl->bWscTrigger == TRUE))
+ 			pEntry->bWscCapable = TRUE;
+ 	}
+ #endif /* WSC_AP_SUPPORT */
+@@ -2653,7 +2625,7 @@ SendAssocResponse:
+ #ifdef WSC_V2_SUPPORT
+ 
+ 		/* If this STA exists, delete it. */
+-		if (pEntry) {
++		if (pEntry && (pEntry->Sst != SST_ASSOC)) {
+ #ifdef RT_CFG80211_SUPPORT
+ 			CFG80211_ApStaDelSendEvent(pAd, pEntry->Addr, wdev->if_dev);
+ #endif /* RT_CFG80211_SUPPORT */
+@@ -2665,9 +2637,9 @@ SendAssocResponse:
+ #endif /* WSC_V2_SUPPORT */
+ 
+ 		if (bAssocSkip == TRUE) {
+-			pEntry = MacTableLookup(pAd, ie_list->Addr2);
++			pEntry = MacTableLookup2(pAd, ie_list->Addr2, wdev);
+ 
+-			if (pEntry) {
++			if (pEntry && (pEntry->Sst != SST_ASSOC)) {
+ #ifdef RT_CFG80211_SUPPORT
+ 				CFG80211_ApStaDelSendEvent(pAd, pEntry->Addr, wdev->if_dev);
+ #endif /* RT_CFG80211_SUPPORT */
+@@ -3471,6 +3443,60 @@ SendAssocResponse:
+ assoc_post:
+ #endif /* OCE_FILS_SUPPORT */
+ 
++	/* Clear the previous Pairwise key table only after the Re/Association
++	 * request has passed all validation above.
++	 */
++	if (StatusCode == MLME_SUCCESS && (pEntry->Sst == SST_ASSOC)) {
++		if ((pEntry->Aid != 0)
++#ifdef DOT11R_FT_SUPPORT
++		&& (!IS_FT_STA(pEntry))
++#endif /* DOT11R_FT_SUPPORT */
++#ifdef OCE_FILS_SUPPORT
++			&& (pEntry->filsInfo.auth_algo != AUTH_MODE_FILS)
++#endif /* OCE_FILS_SUPPORT */
++			&& ((!IS_AKM_OPEN(pEntry->SecConfig.AKMMap)) || (!IS_AKM_SHARED(pEntry->SecConfig.AKMMap))
++#ifdef DOT1X_SUPPORT
++				|| IS_IEEE8021X(&pEntry->SecConfig)
++#endif /* DOT1X_SUPPORT */
++			   )) {
++			ASIC_SEC_INFO *Info;
++			/* clear GTK state */
++			pEntry->SecConfig.Handshake.GTKState = REKEY_NEGOTIATING;
++			NdisZeroMemory(&pEntry->SecConfig.PTK, LEN_MAX_PTK);
++			/* Set key material to Asic */
++
++			os_alloc_mem(pAd, (UCHAR **)&Info, sizeof(ASIC_SEC_INFO));
++			if (Info == NULL) {
++				MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_ASSOC, DBG_LVL_ERROR,
++					"allocate memory for Info failed!\n");
++				goto assoc_check;
++			}
++			os_zero_mem(Info, sizeof(ASIC_SEC_INFO));
++
++			Info->Operation = SEC_ASIC_REMOVE_PAIRWISE_KEY;
++			Info->Wcid = pEntry->wcid;
++#ifdef SW_CONNECT_SUPPORT
++			if (IS_SW_STA(tr_entry))
++				Info->Wcid = tr_entry->HwWcid;
++
++			if (IS_NORMAL_STA(tr_entry))
++#endif /* SW_CONNECT_SUPPORT */
++			{
++				/* Set key material to Asic */
++				HW_ADDREMOVE_KEYTABLE(pAd, Info);
++			}
++#if defined(DOT1X_SUPPORT) && !defined(RADIUS_ACCOUNTING_SUPPORT)
++
++			/* Notify 802.1x daemon to clear this sta info */
++			if (IS_AKM_1X(pEntry->SecConfig.AKMMap)
++				|| IS_IEEE8021X(&pEntry->SecConfig))
++				DOT1X_InternalCmdAction(pAd, pEntry, DOT1X_DISCONNECT_ENTRY);
++
++#endif /* DOT1X_SUPPORT */
++			os_free_mem(Info);
++		}
++	}
++
+ #ifdef DOT11W_PMF_SUPPORT
+ 
+ 	if (StatusCode == MLME_ASSOC_REJ_TEMPORARILY)
+diff --git a/mt_wifi/common/fsm/ap_mgmt_auth.c b/mt_wifi/common/fsm/ap_mgmt_auth.c
+index 65cdf6e2d1..2b10cbd9d1 100644
+--- a/mt_wifi/common/fsm/ap_mgmt_auth.c
++++ b/mt_wifi/common/fsm/ap_mgmt_auth.c
+@@ -718,7 +718,7 @@ VOID ap_peer_auth_req_at_idle_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 		}
+ 	}
+ #endif /* DOT11_EHT_BE */
+-	pEntry = MacTableLookup(pAd, pAuth_info->addr2);
++	pEntry = MacTableLookup2(pAd, pAuth_info->addr2, wdev);
+ 
+ #ifdef DOT11_HE_AX
+ #ifdef WIFI_TWT_SUPPORT
+@@ -801,7 +801,12 @@ VOID ap_peer_auth_req_at_idle_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 		* or auth addr1 != pEntry bssid, remove entry. */
+ 		if (HcGetBandByWdev(wdev) != HcGetBandByWdev(pEntry->wdev) ||
+ 			!RTMPEqualMemory(pAuth_info->addr1, pEntry->wdev->bssid, MAC_ADDR_LEN)) {
+-			MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++			if (pEntry->Sst == SST_ASSOC) {
++				MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_WARN,
++					"AUTH - Bssid does not match for associated STA, keep entry and continue\n");
++			} else {
++				MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++			}
+ 			pEntry = NULL;
+ 			MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_WARN,
+ 				"AUTH - Bssid does not match\n");
+@@ -898,7 +903,7 @@ VOID ap_peer_auth_req_at_idle_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ #endif
+ 
+ 			/* If this STA exists, delete it. */
+-			if (pEntry)
++			if (pEntry && (pEntry->Sst != SST_ASSOC))
+ 				MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+ 
+ 			RTMPSendWirelessEvent(pAd, IW_MAC_FILTER_LIST_EVENT_FLAG, pAuth_info->addr2, wdev->wdev_idx, 0);
+@@ -1073,7 +1078,7 @@ VOID ap_peer_auth_req_at_idle_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 					pAuth_info->addr2,
+ 					REASON_DECLINED);
+ #endif
+-				if (pEntry)
++				if (pEntry && (pEntry->Sst != SST_ASSOC))
+ 					MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+ 
+ 				RTMPSendWirelessEvent(pAd, IW_MAC_FILTER_LIST_EVENT_FLAG, Addr2, apidx, 0);
+@@ -1318,7 +1323,7 @@ VOID ap_peer_auth_req_at_idle_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 				}
+ 			}
+ #endif
+-			pEntry = MacTableLookup(pAd, pAuth_info->addr2);
++			pEntry = MacTableLookup2(pAd, pAuth_info->addr2, wdev);
+ 
+ 			if (!pEntry) {
+ 				MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_SAE, DBG_LVL_INFO,
+@@ -1476,8 +1481,10 @@ VOID ap_peer_auth_req_at_idle_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 				pEntry->is_mbo_bndstr_sta = is_mbo_bndstr_sta;
+ #endif/* MBO_SUPPORT*/
+ 
+-				pEntry->AuthState = AS_AUTHENTICATING;
+-				pEntry->Sst = SST_NOT_AUTH; /* what if it already in SST_ASSOC ??????? */
++				if (pEntry->Sst != SST_ASSOC) {
++					pEntry->AuthState = AS_AUTHENTICATING;
++					pEntry->Sst = SST_NOT_AUTH;
++				}
+ 				/* log this STA in AuthRspAux machine, only one STA is stored. If two STAs using */
+ 				/* SHARED_KEY authentication mingled together, then the late comer will win. */
+ 				COPY_MAC_ADDR(&pAd->ApMlmeAux.Addr, pAuth_info->addr2);
+@@ -1563,8 +1570,10 @@ VOID ap_peer_auth_req_at_idle_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 				REASON_AKMP_NOT_VALID);
+ #endif
+ 			/* If this STA exists, delete it. */
+-			if (pEntry)
+-				MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++			if (pEntry) {
++				if (pEntry->Sst != SST_ASSOC)
++					MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++			}
+ 
+ 			MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_INFO,
+ 				"AUTH - Alg=%d, Seq=%d\n",
+@@ -1644,8 +1653,12 @@ VOID ap_peer_auth_confirm_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 
+ 	if (pEntry && IS_ENTRY_CLIENT(pEntry)) {
+ 		if (!RTMPEqualMemory(auth_info->addr1, pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid, MAC_ADDR_LEN)) {
+-			MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+-			pEntry = NULL;
++			if (pEntry->Sst == SST_ASSOC) {
++				pEntry = NULL;
++			} else {
++				MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++				pEntry = NULL;
++			}
+ 			MTWF_DBG(pAd, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_WARN,
+ 				"AUTH - Bssid does not match\n");
+ 		} else
+@@ -1721,7 +1734,8 @@ VOID ap_peer_auth_confirm_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 						REASON_MIC_FAILURE);
+ #endif
+ 
+-				MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
++				if (pEntry->Sst != SST_ASSOC)
++					MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+ 				/*Chtxt[127]='\0'; */
+ 				/*pAd->ApMlmeAux.Challenge[127]='\0'; */
+ 				MTWF_DBG(NULL, DBG_CAT_MLME, CATMLME_AUTH, DBG_LVL_INFO, "%s\n",
+@@ -1738,7 +1752,7 @@ VOID ap_peer_auth_confirm_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ 				DIAG_CONN_AUTH_FAIL, REASON_UNKNOWN);
+ #endif
+ #ifdef CONN_FAIL_EVENT
+-		if (IS_ENTRY_CLIENT(pEntry))
++		if (pEntry && IS_ENTRY_CLIENT(pEntry))
+ 			ApSendConnFailMsg(pAd,
+ 				pAd->ApCfg.MBSSID[pEntry->func_tb_idx].Ssid,
+ 				pAd->ApCfg.MBSSID[pEntry->func_tb_idx].SsidLen,
+@@ -1747,7 +1761,7 @@ VOID ap_peer_auth_confirm_action(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+ #endif
+ 
+ 		/* If this STA exists, delete it. */
+-		if (pEntry)
++		if (pEntry && (pEntry->Sst != SST_ASSOC))
+ 			MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+ 	}
+ 
+diff --git a/mt_wifi/common/mgmt/mgmt_entrytb.c b/mt_wifi/common/mgmt/mgmt_entrytb.c
+index 85dddac75b..1902e49248 100644
+--- a/mt_wifi/common/mgmt/mgmt_entrytb.c
++++ b/mt_wifi/common/mgmt/mgmt_entrytb.c
+@@ -1680,6 +1680,29 @@ uint8_t _MacTableDeleteEntry(struct _RTMP_ADAPTER *pAd, USHORT wcid, UCHAR *pAdd
+ 	/*disconnect first*/
+ 	mac_entry_disconn_act(pAd, pEntry);
+ 
++#if defined(DOT11_SAE_SUPPORT) && !defined(RT_CFG80211_SUPPORT)
++	{
++		struct __SAE_CFG *sae_cfg = PD_GET_SAE_CFG_PTR(pAd->physical_dev);
++
++		if (sae_cfg && pEntry->wdev) {
++			UCHAR *own_mac = pEntry->wdev->bssid;
++			UCHAR *peer_mac = pEntry->Addr;
++			UCHAR *mld_own_mac = NULL;
++			UCHAR *mld_peer_mac = NULL;
++
++#ifdef DOT11_EHT_BE
++			if (pEntry->mlo.mlo_en) {
++				mld_own_mac = pEntry->wdev->bss_info_argument.mld_info.mld_addr;
++				mld_peer_mac = pEntry->mlo.mld_addr;
++			}
++#endif /* DOT11_EHT_BE */
++
++			delete_sae_instances_by_mac(sae_cfg, own_mac, peer_mac,
++						     mld_own_mac, mld_peer_mac);
++		}
++	}
++#endif /* DOT11_SAE_SUPPORT */
++
+ 	NdisAcquireSpinLock(pAd->MacTabLock);
+ 
+ 	if (pEntry &&
+diff --git a/mt_wifi/common/mlme.c b/mt_wifi/common/mlme.c
+index ffedbfb85b..bc50718a08 100644
+--- a/mt_wifi/common/mlme.c
++++ b/mt_wifi/common/mlme.c
+@@ -6321,27 +6321,8 @@ VOID Drop(RTMP_ADAPTER *pAd, MLME_QUEUE_ELEM *Elem)
+  */
+ UCHAR RandomByte(RTMP_ADAPTER *pAd)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
+-
+-	R = 0;
+-
+-	if (pAd->Mlme.ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&pAd->Mlme.ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (pAd->Mlme.ShiftReg & 0x00000001) {
+-			pAd->Mlme.ShiftReg = ((pAd->Mlme.ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			pAd->Mlme.ShiftReg = pAd->Mlme.ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	(void)pAd;
++	return (UCHAR)os_random32();
+ }
+ 
+ void check_legacy_rates(
+diff --git a/mt_wifi/common/rt_os_util.c b/mt_wifi/common/rt_os_util.c
+index 31584311aa..de336d3955 100644
+--- a/mt_wifi/common/rt_os_util.c
++++ b/mt_wifi/common/rt_os_util.c
+@@ -182,28 +182,7 @@ INT32  RtPrivIoctlSetVal(VOID)
+ 
+ UCHAR MtRandom8(VOID)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
+-	static ULONG shift_reg;
+-
+-	R = 0;
+-
+-	if (shift_reg == 0)
+-		NdisGetSystemUpTime((ULONG *)&shift_reg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (shift_reg & 0x00000001) {
+-			shift_reg = ((shift_reg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			shift_reg = shift_reg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	return (UCHAR)os_random32();
+ }
+ 
+ UINT32 MtRandom32(VOID)
+diff --git a/mt_wifi/common/security/cmm_wpa.c b/mt_wifi/common/security/cmm_wpa.c
+index 83b939cdc9..9c9a959c5f 100644
+--- a/mt_wifi/common/security/cmm_wpa.c
++++ b/mt_wifi/common/security/cmm_wpa.c
+@@ -1269,35 +1269,12 @@ VOID	GenRandom(
+ 	IN	UCHAR			*macAddr,
+ 	OUT	UCHAR			*random)
+ {
+-	INT		i, curr;
+-	UCHAR	local[80], KeyCounter[32];
+-	UCHAR	result[80];
+-	ULONG	CurrentTime;
+-	UCHAR	prefix[] = {'I', 'n', 'i', 't', ' ', 'C', 'o', 'u', 'n', 't', 'e', 'r'};
+-	/* Zero the related information*/
+-	NdisZeroMemory(result, 80);
+-	NdisZeroMemory(local, 80);
+-	NdisZeroMemory(KeyCounter, 32);
+-
+-	for	(i = 0;	i <	32;	i++) {
+-		/* copy the local MAC address*/
+-		COPY_MAC_ADDR(local, macAddr);
+-		curr =	MAC_ADDR_LEN;
+-		/* concatenate the current time*/
+-		NdisGetSystemUpTime(&CurrentTime);
+-		NdisMoveMemory(&local[curr],  &CurrentTime,	sizeof(CurrentTime));
+-		curr +=	sizeof(CurrentTime);
+-		/* concatenate the last result*/
+-		NdisMoveMemory(&local[curr],  result, 32);
+-		curr +=	32;
+-		/* concatenate a variable */
+-		NdisMoveMemory(&local[curr],  &i,  2);
+-		curr +=	2;
+-		/* calculate the result*/
+-		PRF(KeyCounter, 32, prefix, 12, local, curr, result, 32);
+-	}
+-
+-	NdisMoveMemory(random, result,	32);
++	INT i;
++
++	(void)pAd;
++	(void)macAddr;
++	for (i = 0; i < 32; i++)
++		random[i] = (UCHAR)os_random32();
+ }
+ 
+ 
+@@ -1515,9 +1492,10 @@ BOOLEAN RTMPCheckWPAframe(
+ 		return FALSE;
+ 
+ 	/* Skip LLC or ETH header */
+-	if (eth_frame == TRUE)
+-		pData += LENGTH_802_3;
+-	else {
++	if (eth_frame == TRUE) {
++		/* pData points to an 802.3 header; leave the EtherType for the check below. */
++		pData += LENGTH_802_3 - 2;
++	} else {
+ 		/* Cisco 1200 AP may send packet with SNAP_BRIDGE_TUNNEL*/
+ 		if (NdisEqualMemory(SNAP_802_1H, pData, 6) ||
+ 			NdisEqualMemory(SNAP_BRIDGE_TUNNEL, pData, 6))
+@@ -7426,6 +7404,90 @@ static VOID WpaEAPOLStartAction(
+ 	log_time_end(LOG_TIME_CONNECTION, "eapol_start", DBG_LVL_INFO, &tl);
+ }
+ 
++/* Verify the MIC of an EAPOL-Key Request (MIC failure report).  The Request
++ * frame carries the Supplicant's own request counter, not the Authenticator
++ * replay counter, so WpaMessageSanity(EAPOL_PAIR_MSG_4) cannot be used here.
++ */
++static BOOLEAN WpaVerifyMicFailureReport(
++	IN PRTMP_ADAPTER pAd,
++	IN PEAPOL_PACKET pMsg,
++	IN ULONG MsgLen,
++	IN struct _SECURITY_CONFIG *pSecConfig,
++	IN MAC_TABLE_ENTRY *pEntry)
++{
++	UCHAR rcvd_mic[LEN_KEY_DESC_MIC_MAX], mic[LEN_KEY_DESC_MIC_MAX], digest[80];
++	KEY_INFO EapolKeyInfo;
++	UINT eapol_len;
++	UINT8 mic_len = LEN_KEY_DESC_MIC;
++	UINT min_eapol_len, max_eapol_len;
++	UCHAR *PTK = NULL;
++	UINT8 *key_data_len_ptr = NULL;
++
++	(void)pAd;
++	if (!pMsg || !pSecConfig || !pEntry)
++		return FALSE;
++
++	PTK = pSecConfig->PTK;
++
++	if (IS_AKM_SHA384(pSecConfig->AKMMap) ||
++	    (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384))
++		mic_len = LEN_KEY_DESC_MIC_SHA384;
++
++	min_eapol_len = MIN_LEN_OF_EAPOL_KEY_FRAME_EXCEPT_MIC + mic_len;
++	max_eapol_len = min_eapol_len + MAX_LEN_OF_RSNIE;
++
++	NdisZeroMemory(mic, sizeof(mic));
++	NdisZeroMemory(digest, sizeof(digest));
++	NdisZeroMemory(&EapolKeyInfo, sizeof(EapolKeyInfo));
++	NdisMoveMemory((PUCHAR)&EapolKeyInfo, (PUCHAR)&pMsg->KeyDesc.KeyInfo, sizeof(KEY_INFO));
++	*((USHORT *)&EapolKeyInfo) = cpu2le16(*((USHORT *)&EapolKeyInfo));
++
++	eapol_len = CONV_ARRARY_TO_UINT16(pMsg->Body_Len) + LENGTH_EAPOL_H;
++	if ((MsgLen < eapol_len) ||
++	    (eapol_len < min_eapol_len) || (eapol_len > max_eapol_len))
++		return FALSE;
++
++	key_data_len_ptr = pMsg->KeyDesc.KeyMicAndData + mic_len;
++	if (CONV_ARRARY_TO_UINT16(key_data_len_ptr) != 0)
++		return FALSE;
++
++	NdisZeroMemory(rcvd_mic, sizeof(rcvd_mic));
++	NdisMoveMemory(rcvd_mic, pMsg->KeyDesc.KeyMicAndData, mic_len);
++	NdisZeroMemory(pMsg->KeyDesc.KeyMicAndData, mic_len);
++
++	if (EapolKeyInfo.KeyDescVer == KEY_DESC_TKIP) {
++		RT_HMAC_MD5(PTK, LEN_PTK_KCK, (PUCHAR)pMsg, eapol_len, mic, MD5_DIGEST_SIZE);
++	} else if (EapolKeyInfo.KeyDescVer == KEY_DESC_AES) {
++		RT_HMAC_SHA1(PTK, LEN_PTK_KCK, (PUCHAR)pMsg, eapol_len, digest, SHA1_DIGEST_SIZE);
++		NdisMoveMemory(mic, digest, LEN_KEY_DESC_MIC);
++	} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED) && IS_AKM_SHA384(pSecConfig->AKMMap)) {
++		RT_HMAC_SHA384(PTK, LEN_PTK_KCK_SHA384, (PUCHAR)pMsg, eapol_len,
++			       mic, LEN_KEY_DESC_MIC_SHA384);
++	} else if (IS_AKM_WPA3PSK(pSecConfig->AKMMap)) {
++		UINT mlen = AES_KEY128_LENGTH;
++
++		AES_CMAC((PUCHAR)pMsg, eapol_len, PTK, LEN_PTK_KCK, mic, &mlen);
++	} else if (IS_AKM_OWE(pSecConfig->AKMMap) &&
++		   (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA256)) {
++		RT_HMAC_SHA256(PTK, LEN_PTK_KEK, (PUCHAR)pMsg, eapol_len, mic, LEN_KEY_DESC_MIC);
++	} else if (IS_AKM_OWE(pSecConfig->AKMMap) &&
++		   (pSecConfig->key_deri_alg == SEC_KEY_DERI_SHA384)) {
++		RT_HMAC_SHA384(PTK, LEN_PTK_KCK_SHA384, (PUCHAR)pMsg, eapol_len,
++			       mic, LEN_KEY_DESC_MIC_SHA384);
++	} else if ((EapolKeyInfo.KeyDescVer == KEY_DESC_EXT) ||
++		   (EapolKeyInfo.KeyDescVer == KEY_DESC_NOT_DEFINED)) {
++		UINT mlen = AES_KEY128_LENGTH;
++
++		AES_CMAC((PUCHAR)pMsg, eapol_len, PTK, LEN_PTK_KCK, mic, &mlen);
++	} else {
++		NdisMoveMemory(pMsg->KeyDesc.KeyMicAndData, rcvd_mic, mic_len);
++		return FALSE;
++	}
++
++	NdisMoveMemory(pMsg->KeyDesc.KeyMicAndData, rcvd_mic, mic_len);
++	return NdisEqualMemory(rcvd_mic, mic, mic_len);
++}
++
+ 
+ /*
+     ==========================================================================
+@@ -7561,6 +7623,11 @@ static VOID WpaEAPOLKeyAction(
+ 		/* An EAPOL-Key frame that is sent by the Supplicant in response to an EAPOL-*/
+ 		/* Key frame from the Authenticator must not have the Ack bit set.*/
+ 		if (peerKeyInfo.KeyAck == 1) {
++			if (IS_ENTRY_CLIENT(pEntry)) {
++				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_WARN,
++					"AP drop EAPOL-Key with KeyAck=1 from STA "MACSTR"\n", MAC2STR(pHeader->Addr2));
++				return;
++			}
+ 			/* The frame is snet by Authenticator. So the Supplicant side shall handle this.*/
+ 			/*
+ 				IOT with 3COM 3CRWE454G72, Mode : WL-525 : According to 802.11i spec, actually we don't need to check the peerKeyInfo.Secure == 0 form peer RootAP
+@@ -7604,6 +7671,11 @@ static VOID WpaEAPOLKeyAction(
+ 					PeerGroupMsg1Action(pAd, pEntry, &pEntry->SecConfig, Elem);
+ 			}
+ 		} else {
++			if (IS_ENTRY_PEER_AP(pEntry)) {
++				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_WARN,
++					"STA drop EAPOL-Key with KeyAck=0 from AP "MACSTR"\n", MAC2STR(pHeader->Addr2));
++				return;
++			}
+ 			/* The frame is snet by Supplicant.So the Authenticator side shall handle this. */
+ #ifdef CONFIG_AP_SUPPORT
+ 			if ((peerKeyInfo.KeyMic == 1) && (peerKeyInfo.Request == 1)
+@@ -7613,6 +7685,14 @@ static VOID WpaEAPOLKeyAction(
+ 				/* A Michael MIC Failure Report is an EAPOL-Key frame with */
+ 				/* the following Key Information field bits set to 1: */
+ 				/* MIC bit, Error bit, Request bit, Secure bit.*/
++				if (!WpaVerifyMicFailureReport(pAd, pEapol_packet,
++							       Elem->MsgLen - hdr_len - LENGTH_802_1_H,
++							       pSecConfig, pEntry)) {
++					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_WARN,
++						"MIC Failure Report with invalid MIC/replay from "MACSTR"\n",
++						MAC2STR(pHeader->Addr2));
++					return;
++				}
+ 				MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_KEY, DBG_LVL_ERROR,
+ 					"Received an Michael MIC Failure Report, active countermeasure\n");
+ 				RTMP_HANDLE_COUNTER_MEASURE(pAd, pEntry);
+diff --git a/mt_wifi/common/security/crypt_biginteger.c b/mt_wifi/common/security/crypt_biginteger.c
+index ed994d01fd..4663a560e4 100644
+--- a/mt_wifi/common/security/crypt_biginteger.c
++++ b/mt_wifi/common/security/crypt_biginteger.c
+@@ -321,26 +321,7 @@ VOID BigInteger_Print (
+ 
+ static UCHAR randombyte(void)
+ {
+-	ULONG i;
+-	UCHAR R = 0, Result;
+-	static ULONG ShiftReg;
+-
+-	if (ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (ShiftReg & 0x00000001) {
+-			ShiftReg = ((ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			ShiftReg = ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	return (UCHAR)os_random32();
+ }
+ 
+ INT BigInteger_rand_range(IN BIG_INTEGER * range, INOUT BIG_INTEGER * r)
+diff --git a/mt_wifi/common/security/pmf/pmf.c b/mt_wifi/common/security/pmf/pmf.c
+index 31c4ceae51..abdca47ffe 100644
+--- a/mt_wifi/common/security/pmf/pmf.c
++++ b/mt_wifi/common/security/pmf/pmf.c
+@@ -1034,7 +1034,7 @@ INT PMF_RobustFrameClassify(
+ 			 || (IsRx && (pHdr->FC.Wep == 0))) {
+ 			if (frame_len < (octet_idx + 1))
+ 				return NORMAL_FRAME;
+-			Category = (UCHAR) (pHdr->Octet[octet_idx]);
++			Category = (UCHAR) (pHdr->Octet[octet_idx] & 0x7F);
+ 
+ 			switch (Category) {
+ 			/* Refer to IEEE 802.11w Table7-24 */
+diff --git a/mt_wifi/common/security/wpa3/bn_lib.c b/mt_wifi/common/security/wpa3/bn_lib.c
+index b1e7a8666f..656b8258bf 100644
+--- a/mt_wifi/common/security/wpa3/bn_lib.c
++++ b/mt_wifi/common/security/wpa3/bn_lib.c
+@@ -6369,27 +6369,7 @@ end:
+ 
+ static UCHAR randombyte(void)
+ {
+-	ULONG i;
+-	UCHAR R, Result;
+-	static ULONG ShiftReg;
+-	R = 0;
+-
+-	if (ShiftReg == 0)
+-		NdisGetSystemUpTime((ULONG *)&ShiftReg);
+-
+-	for (i = 0; i < 8; i++) {
+-		if (ShiftReg & 0x00000001) {
+-			ShiftReg = ((ShiftReg ^ LFSR_MASK) >> 1) | 0x80000000;
+-			Result = 1;
+-		} else {
+-			ShiftReg = ShiftReg >> 1;
+-			Result = 0;
+-		}
+-
+-		R = (R << 1) | Result;
+-	}
+-
+-	return R;
++	return (UCHAR)os_random32();
+ }
+ 
+ static int bnrand(int pseudorand, BIGNUM *rnd, int bits, int top, int bottom)
+diff --git a/mt_wifi/common/security/wpa3/owe.c b/mt_wifi/common/security/wpa3/owe.c
+index b8d3af2ab2..89d57a98e0 100644
+--- a/mt_wifi/common/security/wpa3/owe.c
++++ b/mt_wifi/common/security/wpa3/owe.c
+@@ -170,9 +170,15 @@ INT process_ecdh_element(
+ 	struct _SECURITY_CONFIG *sec_config = &entry->SecConfig;
+ 	BOOLEAN ret = MLME_SUCCESS;
+ 
++	if (!ext_ie_ptr)
++		return MLME_UNSPECIFY_FAIL;
++
+ 	if ((ext_ie_ptr->ext_ie_id == 0) && (ext_ie_ptr->length == 0))
+ 		return MLME_SUCCESS;
+ 
++	if (ie_len <= (1 + sizeof(UINT16)))
++		return MLME_UNSPECIFY_FAIL;
++
+ 	remain_len = ie_len - 1;/*the length which starts from group field directly.*/
+ 	pos = (UCHAR *)&ext_ie_ptr->group;/*start from group field directly.*/
+ 
+@@ -353,7 +359,7 @@ INT build_owe_dh_ie(struct _RTMP_ADAPTER *ad,
+ 		  UCHAR *buf,
+ 		  UCHAR group)
+ {
+-	OWE_INFO *owe = &pentry->SecConfig.owe;
++	OWE_INFO *owe = NULL;
+ 
+ 	EC_GROUP_INFO *ec_group = NULL;
+ 	EC_GROUP_INFO_BI *ec_group_bi = NULL;
+@@ -366,11 +372,21 @@ INT build_owe_dh_ie(struct _RTMP_ADAPTER *ad,
+ 	UINT16 g = group;
+ 	UINT pub_buf_length = 0;
+ 
++	if (!pentry || !buf)
++		return 0;
++
++	owe = &pentry->SecConfig.owe;
+ 	ec_group = (EC_GROUP_INFO *)owe->group_info;
+ 	ec_group_bi = (EC_GROUP_INFO_BI *)owe->group_info_bi;
+ 
+ 	my_pub_key = (BIG_INTEGER_EC_POINT *)owe->pub_key;
+ 
++	if (!ec_group || !ec_group_bi || !my_pub_key || !my_pub_key->x || (ec_group->prime_len == 0)) {
++		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
++			 "OWE group/pubkey not initialized!\n");
++		return 0;
++	}
++
+ 	if (os_alloc_mem(NULL, (UCHAR **)&pub_buf, ec_group->prime_len) == NDIS_STATUS_FAILURE) {
+ 		MTWF_DBG(ad, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
+ 				 "alloc mem failed...\n");
+diff --git a/mt_wifi/common/security/wpa3/sae.c b/mt_wifi/common/security/wpa3/sae.c
+index a74e6f9764..4455a8ab96 100644
+--- a/mt_wifi/common/security/wpa3/sae.c
++++ b/mt_wifi/common/security/wpa3/sae.c
+@@ -619,6 +619,35 @@ VOID delete_sae_instance(
+ 	return;
+ }
+ 
++VOID delete_sae_instances_by_mac(
++	IN SAE_CFG *pSaeCfg,
++	IN UCHAR *own_mac,
++	IN UCHAR *peer_mac,
++	IN UCHAR *mld_own_mac,
++	IN UCHAR *mld_peer_mac)
++{
++	UINT32 i;
++
++	if (!pSaeCfg || !own_mac || !peer_mac)
++		return;
++
++	NdisAcquireSpinLock(&pSaeCfg->sae_cfg_lock);
++	for (i = 0; i < PD_GET_HW_WTBL_MAX(pSaeCfg->ph_dev); i++) {
++		SAE_INSTANCE *pSaeIns = &pSaeCfg->sae_ins[i];
++
++		if (pSaeIns->valid == FALSE)
++			continue;
++
++		if ((RTMPEqualMemory(pSaeIns->own_mac, own_mac, MAC_ADDR_LEN) &&
++		     RTMPEqualMemory(pSaeIns->peer_mac, peer_mac, MAC_ADDR_LEN)) ||
++		    (pSaeIns->is_mlo_connect && mld_own_mac && mld_peer_mac &&
++		     RTMPEqualMemory(pSaeIns->mld_own_mac, mld_own_mac, MAC_ADDR_LEN) &&
++		     RTMPEqualMemory(pSaeIns->mld_peer_mac, mld_peer_mac, MAC_ADDR_LEN)))
++			delete_instance(pSaeCfg, pSaeIns);
++	}
++	NdisReleaseSpinLock(&pSaeCfg->sae_cfg_lock);
++}
++
+ static VOID delete_existed_mlo_sae_instance(
+ 	IN SAE_CFG *pSaeCfg,
+ 	IN SAE_INSTANCE * pSaeIns)
+@@ -1081,10 +1110,8 @@ UCHAR sae_handle_auth(
+ 			if (pSaeIns->state == SAE_NOTHING) {
+ 				NdisMoveMemory(data, &Fr->Octet[6], 2); /* copy peer group id */
+ 				data_len = 2;
+-				if (pSaeIns->connect_type == SAE_CONNECTION_TYPE_LOOPING) {
+-					delete_sae_instance(pSaeIns);
+-					pSaeIns = NULL;
+-				}
++				delete_sae_instance(pSaeIns);
++				pSaeIns = NULL;
+ 				break;
+ 			}
+ 			/* 12.4.8.6.4(COMMITTED) If the Status is zero, the finite cyclic group field is checked. If the group is not supported, BadGrp shall be set and the value of Sync shall be checked.
+diff --git a/mt_wifi/include/common/security/sae.h b/mt_wifi/include/common/security/sae.h
+index 6ca8d90670..67391999e3 100644
+--- a/mt_wifi/include/common/security/sae.h
++++ b/mt_wifi/include/common/security/sae.h
+@@ -65,6 +65,13 @@ SAE_INSTANCE *create_sae_instance(
+ VOID delete_sae_instance(
+ 	IN SAE_INSTANCE *pSaeIns);
+ 
++VOID delete_sae_instances_by_mac(
++	IN SAE_CFG *pSaeCfg,
++	IN UCHAR *own_mac,
++	IN UCHAR *peer_mac,
++	IN UCHAR *mld_own_mac,
++	IN UCHAR *mld_peer_mac);
++
+ UCHAR set_sae_instance_removable(
+ 	IN SAE_CFG * pSaeCfg,
+ 	IN UCHAR *own_mac,
