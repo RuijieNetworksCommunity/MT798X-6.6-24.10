@@ -2008,7 +2008,7 @@ define Device/ruijie_rg-be72-pro
   DEVICE_DTS_DIR := ../dts
   KERNEL_IN_UBI := 1
   DEVICE_DTS := mt7988d-ruijie-rg-be72-pro
-  DEVICE_PACKAGES += mt798x-2p5g-phy-firmware-internal kmod-mt7992-23-firmware kmod-mt7992-firmware mt7988-wo-firmware kmod-usb3 automount swconfig kmod-rtl837x_gsw
+  DEVICE_PACKAGES += mt798x-2p5g-phy-firmware-internal kmod-mt7992-23-firmware kmod-mt7992-firmware mt7988-wo-firmware kmod-usb3 automount swconfig kmod-switch-rtl837x
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += ruijie_rg-be72-pro
@@ -2020,7 +2020,7 @@ define Device/ruijie_rg-be72-pro-mod
   DEVICE_DTS_DIR := ../dts
   KERNEL_IN_UBI := 1
   DEVICE_DTS := mt7988d-ruijie-rg-be72-pro-mod
-  DEVICE_PACKAGES += mt798x-2p5g-phy-firmware-internal kmod-mt7992-23-firmware kmod-mt7992-firmware mt7988-wo-firmware kmod-usb3 automount swconfig kmod-rtl837x_gsw
+  DEVICE_PACKAGES += mt798x-2p5g-phy-firmware-internal kmod-mt7992-23-firmware kmod-mt7992-firmware mt7988-wo-firmware kmod-usb3 automount swconfig kmod-switch-rtl837x
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += ruijie_rg-be72-pro-mod
@@ -2029,7 +2029,7 @@ define Device/ruijie_rg-be72-pro-dsa-mod
   $(call Device/ruijie_rg-be72-pro-mod)
   DEVICE_MODEL := RG-BE72 Pro DSA
   DEVICE_DTS := mt7988d-ruijie-rg-be72-pro-dsa-mod
-  DEVICE_PACKAGES += kmod-rtl8372n_dsa
+  DEVICE_PACKAGES += kmod-dsa-rtl837x
 endef
 TARGET_DEVICES += ruijie_rg-be72-pro-dsa-mod
 
@@ -2039,7 +2039,7 @@ define Device/ruijie_rg-be68-ultra
   DEVICE_DTS_DIR := ../dts
   KERNEL_IN_UBI := 1
   DEVICE_DTS := mt7988d-ruijie-rg-be68-ultra
-  DEVICE_PACKAGES += kmod-mt7992-23-firmware kmod-mt7992-firmware mt7988-wo-firmware swconfig kmod-rtl837x_gsw
+  DEVICE_PACKAGES += kmod-mt7992-23-firmware kmod-mt7992-firmware mt7988-wo-firmware swconfig kmod-switch-rtl837x
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += ruijie_rg-be68-ultra
@@ -2051,7 +2051,7 @@ define Device/ruijie_rg-be68-ultra-mod
   DEVICE_DTS_DIR := ../dts
   KERNEL_IN_UBI := 1
   DEVICE_DTS := mt7988d-ruijie-rg-be68-ultra-mod
-  DEVICE_PACKAGES += kmod-mt7992-23-firmware kmod-mt7992-firmware mt7988-wo-firmware swconfig kmod-rtl837x_gsw
+  DEVICE_PACKAGES += kmod-mt7992-23-firmware kmod-mt7992-firmware mt7988-wo-firmware swconfig kmod-switch-rtl837x
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += ruijie_rg-be68-ultra-mod
@@ -2060,7 +2060,7 @@ define Device/ruijie_rg-be68-ultra-dsa-mod
   $(call Device/ruijie_rg-be68-ultra-mod)
   DEVICE_MODEL := RG-BE68 Ultra DSA
   DEVICE_DTS := mt7988d-ruijie-rg-be68-ultra-dsa-mod
-  DEVICE_PACKAGES += kmod-rtl8372n_dsa
+  DEVICE_PACKAGES += kmod-dsa-rtl837x
 endef
 TARGET_DEVICES += ruijie_rg-be68-ultra-dsa-mod
 
@@ -2071,7 +2071,7 @@ define Device/tplink_tl-7dr7299-v1
   DEVICE_DTS := mt7988a-tplink-tl-7dr7299-v1
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := kmod-mt7992-firmware mt7988-wo-firmware \
-	kmod-rtl837x_gsw kmod-rtl8261d swconfig kmod-sfp kmod-usb3 automount
+	kmod-switch-rtl837x kmod-phy-rtl8261d swconfig kmod-sfp kmod-usb3 automount
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
@@ -2095,7 +2095,7 @@ define Device/tplink_tl-7dr7299-v1-dsa
   DEVICE_DTS := mt7988a-tplink-tl-7dr7299-v1-dsa
   DEVICE_DTS_DIR := ../dts
   DEVICE_PACKAGES := kmod-mt7992-firmware mt7988-wo-firmware \
-	kmod-rtl8372n_dsa kmod-rtl8261d kmod-sfp kmod-usb3 automount
+	kmod-dsa-rtl837x kmod-phy-rtl8261d kmod-sfp kmod-usb3 automount
   KERNEL_LOADADDR := 0x48000000
   UBINIZE_OPTS := -E 5
   BLOCKSIZE := 128k
@@ -2118,7 +2118,7 @@ define Device/hiveton_h87pro-evb-nand
   DEVICE_DTS := mt7987a-hiveton-h87pro-evb-nand
   DEVICE_DTS_DIR := ../dts
   KERNEL_LOADADDR := 0x40080000
-  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal swconfig kmod-rtl837x_gsw kmod-sfp blkid
+  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal swconfig kmod-switch-rtl837x kmod-sfp blkid
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += hiveton_h87pro-evb-nand
@@ -2129,7 +2129,7 @@ define Device/hiveton_h87pro-evb-emmc
   DEVICE_DTS := mt7987a-hiveton-h87pro-evb-emmc
   DEVICE_DTS_DIR := ../dts
   KERNEL_LOADADDR := 0x40080000
-  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal swconfig kmod-rtl837x_gsw kmod-sfp blkid e2fsprogs f2fsck mkf2fs 
+  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal swconfig kmod-switch-rtl837x kmod-sfp blkid e2fsprogs f2fsck mkf2fs 
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += hiveton_h87pro-evb-emmc
@@ -2139,7 +2139,7 @@ define Device/hiveton_h87pro
   DEVICE_MODEL := h87pro
   DEVICE_DTS := mt7987a-hiveton-h87pro
   DEVICE_DTS_DIR := ../dts
-  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal swconfig kmod-rtl837x_gsw kmod-sfp blkid
+  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal swconfig kmod-switch-rtl837x kmod-sfp blkid
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
 TARGET_DEVICES += hiveton_h87pro
@@ -2149,7 +2149,7 @@ define Device/hiveton_h87pro-dsa
   DEVICE_MODEL := h87pro (DSA)
   DEVICE_DTS := mt7987a-hiveton-h87pro-dsa
   DEVICE_DTS_DIR := ../dts
-  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal kmod-sfp kmod-usb3 kmod-rtl8372n-dsa kmod-i2c-gpio \
+  DEVICE_PACKAGES := mt798x-2p5g-phy-firmware-internal kmod-sfp kmod-usb3 kmod-dsa-rtl837x kmod-i2c-gpio \
    blkid automount e2fsprogs f2fsck mkf2fs
   IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
 endef
